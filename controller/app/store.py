@@ -102,6 +102,12 @@ class Store:
         self.sessions = Sessions(self._db, self._lock)
         self.users = Users(self._db, self._lock, os.environ.get("UI_USERNAME", "admin"))
 
+    @property
+    def rev(self) -> int:
+        """Moves with every write (history lines saved, unsaved, added or pruned), so the
+        live feed knows when the history it shows has changed."""
+        return self._db.total_changes
+
     def has_any(self, source: str) -> bool:
         with self._lock:
             row = self._db.execute("SELECT 1 FROM seen WHERE source=? LIMIT 1", (source,)).fetchone()

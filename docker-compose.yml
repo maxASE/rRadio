@@ -27,6 +27,8 @@ services:
       WIDGET_PUBLIC: ${WIDGET_PUBLIC:-false}
       REVIEW_PAIRING_CODE: ${REVIEW_PAIRING_CODE:-}
       PUBLIC_STREAM_BASE: ${PUBLIC_STREAM_BASE:-}
+      # Reverse proxies whose X-Forwarded-For is believed (default: this machine and the local network).
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fd00::/8}
       ICECAST_PUBLIC_PORT: ${ICECAST_PORT:-8000}
       LIQUIDSOAP_URL: http://liquidsoap:8005
       ICECAST_STATUS_URL: http://icecast:8000/status-json.xsl
