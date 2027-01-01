@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import calendar
 import dataclasses
 import hashlib
@@ -371,10 +372,35 @@ def _parse_duration(v) -> float | None:
     return secs or None
 
 
+# Per feed URL: (ETag, Last-Modified, items) of the last full answer. Asked again with
+# these, an unchanged feed answers 304 with no body, and nothing needs parsing.
+_feed_cache: dict[str, tuple[str, str, list]] = {}
+
+
 async def podcast_latest(p: Podcast) -> list[Item]:
-    r = await shared().get(p.url)
+    cached = _feed_cache.get(p.url)
+    headers = {}
+    if cached:
+        if cached[0]:
+            headers["If-None-Match"] = cached[0]
+        if cached[1]:
+            headers["If-Modified-Since"] = cached[1]
+    r = await shared().get(p.url, headers=headers)
+    if r.status_code == 304 and cached:
+        return [copy.copy(i) for i in cached[2]]  # the engine may change the ones it gets
     r.raise_for_status()
-    feed = feedparser.parse(r.content)
+    # Parsing a big feed takes a good part of a second: not on the loop that plays the radio.
+    items = await asyncio.to_thread(_parse_podcast, p, r.content)
+    etag, modified = r.headers.get("etag", ""), r.headers.get("last-modified", "")
+    if etag or modified:
+        _feed_cache[p.url] = (etag, modified, items)
+    else:
+        _feed_cache.pop(p.url, None)
+    return [copy.copy(i) for i in items]
+
+
+def _parse_podcast(p: Podcast, content: bytes) -> list[Item]:
+    feed = feedparser.parse(content)
     cover = (feed.feed.get("image") or {}).get("href", "")
     items = []
     for e in feed.entries:
@@ -404,7 +430,8 @@ async def podcast_latest(p: Podcast) -> list[Item]:
 async def feed_title(url: str) -> str:
     r = await shared().get(url)
     r.raise_for_status()
-    return feedparser.parse(r.content).feed.get("title", "")
+    feed = await asyncio.to_thread(feedparser.parse, r.content)
+    return feed.feed.get("title", "")
 
 
 # --- Downloading -----------------------------------------------------------

@@ -11,9 +11,11 @@ import re
 import time
 from collections import OrderedDict
 from html.parser import HTMLParser
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
+from PIL import Image, ImageOps
 from starlette.concurrency import run_in_threadpool
 
 from .sources import client
@@ -38,6 +40,71 @@ def save_image(data: bytes, ctype: str) -> str:
     name = hashlib.sha1(data).hexdigest()[:16] + ext
     (IMAGES_DIR / name).write_bytes(data)
     return UPLOADED + name
+
+
+# Pictures are kept at most this wide or tall: podcast covers are often 3000 pixels and a
+# few MB, which phones then download just to scale them down to a few hundred.
+KEEP_SIDE = 800
+# Widths an app may ask for with ?w= (rounded up to the next one), so a handful of sizes
+# are made and kept rather than one per pixel.
+WIDTHS = (120, 240, 480)
+
+
+def shrink(image: tuple[bytes, str], side: int = KEEP_SIDE) -> tuple[bytes, str]:
+    """`image` scaled down to at most `side` pixels on its longer side: a JPEG, or a PNG when
+    it has transparency. Small pictures, SVGs and anything Pillow can't read stay as they are."""
+    data, ctype = image
+    if "svg" in ctype:
+        return image
+    try:
+        with Image.open(BytesIO(data)) as im:
+            if max(im.size) <= side and len(data) < 200_000:
+                return image
+            im = ImageOps.exif_transpose(im)
+            im.thumbnail((side, side), Image.Resampling.LANCZOS)
+            alpha = im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info)
+            out = BytesIO()
+            if alpha:
+                im.convert("RGBA").save(out, "PNG", optimize=True)
+                small = (out.getvalue(), "image/png")
+            else:
+                im.convert("RGB").save(out, "JPEG", quality=85, optimize=True, progressive=True)
+                small = (out.getvalue(), "image/jpeg")
+    except Exception:  # not a picture Pillow knows (or a broken one): pass it on untouched
+        return image
+    return small if len(small[0]) < len(data) else image
+
+
+def width_for(w: int | None) -> int | None:
+    """The kept size a ?w= asks for, or None for the full (already limited) picture."""
+    if not w or w <= 0:
+        return None
+    return next((x for x in WIDTHS if x >= w), None)
+
+
+class Scaled:
+    """Smaller copies of pictures for ?w=, made once and kept in memory (a few KB each)."""
+
+    def __init__(self, size: int = 600):
+        self.items: OrderedDict[tuple[str, int], tuple[bytes, str]] = OrderedDict()
+        self.size = size
+
+    async def get(self, name: str, image: tuple[bytes, str], w: int | None) -> tuple[bytes, str]:
+        side = width_for(w)
+        if side is None:
+            return image
+        key = (name, side)
+        hit = self.items.get(key)
+        if hit is None:
+            hit = await run_in_threadpool(shrink, image, side)
+            self.items[key] = hit
+            while len(self.items) > self.size:
+                self.items.popitem(last=False)
+        self.items.move_to_end(key)
+        return hit
+
+
+scaled = Scaled()
 
 
 def image_file(name: str) -> Path | None:
@@ -167,6 +234,11 @@ class ArtCache:
         try:
             image = await run_in_threadpool(self._read_disk, key)
             if image:
+                if len(image[0]) > 200_000:  # kept at full size by an older version
+                    small = await run_in_threadpool(shrink, image)
+                    if small is not image:
+                        image = small
+                        await run_in_threadpool(self._write_disk, key, image)
                 self._remember(key, image)
                 return image
             url = self.urls.get(key)
@@ -185,6 +257,7 @@ class ArtCache:
             self.errors.pop(key, None)
             self.failures.pop(key, None)
             self.failed_at.pop(key, None)
+            image = await run_in_threadpool(shrink, image)
             self._remember(key, image)
             await run_in_threadpool(self._write_disk, key, image)
             return image

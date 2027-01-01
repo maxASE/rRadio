@@ -29,7 +29,7 @@ from pydantic import BaseModel, ValidationError
 from . import API_VERSION, __version__
 from . import access as accmod
 from . import media, transfer
-from .art import count_station_click, find_station_logo, image_file, save_image, search_stations
+from .art import count_station_click, find_station_logo, image_file, save_image, scaled, search_stations, width_for
 from .access import ADMIN, ANON, Access, merge_user_config, visible_config
 from .config import CONFIG_PATH, SECRET_MASK, STREAM_FORMATS, STREAM_INFO, Config, ConfigStore, Podcast, Station, dump
 from .engine import SAVED_DIR, Engine, short_error
@@ -119,11 +119,19 @@ async def basic_auth(request: Request, call_next):
         # The browser logs in on /login and gets a cookie; dashboards and scripts may send Basic auth.
         a = await run_in_threadpool(session_access, request.cookies.get(COOKIE, ""))
         if a is None and auth.lower().startswith("basic "):
+            # The same limit on wrong passwords as the log-in page, or Basic auth would be
+            # the way to try passwords without end.
+            addr = request.client.host if request.client else ""
+            if sessions.blocked(addr):
+                return JSONResponse({"detail": "Too many wrong passwords. Wait five minutes and try again."}, status_code=429)
             try:
                 name, _, pw = base64.b64decode(auth[6:]).decode().partition(":")
                 a = await run_in_threadpool(login_access, name, pw)
             except Exception:
                 a = None
+            if a is None:
+                sessions.failed(addr)
+                log.warning("wrong Basic auth password from %s", addr)
         if a is None:
             if request.method == "GET" and not path.startswith("/api/"):
                 return RedirectResponse("/login" + ("" if path == "/" else "?next=" + quote(path)), status_code=303)
@@ -344,6 +352,8 @@ async def events(request: Request, channel: str | None = None):
 
     async def feed():
         started, seen = time.monotonic(), -1
+        last = ""  # what this feed sent last, without the clock
+        wrote = time.monotonic()
         engine.feeds += 1
         try:
             yield "retry: 3000\n\n"
@@ -352,10 +362,16 @@ async def events(request: Request, channel: str | None = None):
                 if engine.version != seen:
                     seen = engine.version
                     data = build_status(request, channel, a, shared=True) if a.admin or channel else empty_status()
-                    yield f"data: {json.dumps(data, default=str)}\n\n"
-                else:
+                    # A change elsewhere (another channel, someone else's source) often leaves
+                    # what this feed shows as it was: then the phone isn't woken for nothing.
+                    same = json.dumps({k: v for k, v in data.items() if k != "time"}, default=str, sort_keys=True)
+                    if same != last:
+                        last, wrote = same, time.monotonic()
+                        yield f"data: {json.dumps(data, default=str)}\n\n"
+                if time.monotonic() - wrote >= EVENTS_PING:
+                    wrote = time.monotonic()
                     yield ": ping\n\n"
-                await engine.wait_change(seen, EVENTS_PING)
+                await engine.wait_change(seen, max(0.5, EVENTS_PING - (time.monotonic() - wrote)))
         finally:
             engine.feeds -= 1
 
@@ -695,10 +711,16 @@ async def upload_image(file: UploadFile = File(...)):
 
 
 @app.get("/api/images/{name}", include_in_schema=False)
-async def get_image(name: str):
+async def get_image(name: str, w: int | None = None):
     p = image_file(name)
     if p is None:
         raise HTTPException(404, "no such picture")
+    if width_for(w):  # a phone asking for a small copy (a list row, the lock screen)
+        data = await run_in_threadpool(p.read_bytes)
+        small, ctype = await scaled.get(name, (data, mimetypes.guess_type(p.name)[0] or "application/octet-stream"), w)
+        return Response(small, media_type=ctype, headers={
+            "Cache-Control": "private, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox"})
     return FileResponse(p, headers={"Cache-Control": "private, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff",
                                     "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox"})
 
@@ -729,12 +751,13 @@ async def art_now(channel: str):
 
 
 @app.get("/api/art/{key}", include_in_schema=False)
-async def art(key: str):
-    """The picture for something on air, as handed out in /api/status."""
+async def art(key: str, w: int | None = None):
+    """The picture for something on air, as handed out in /api/status. `w` asks for a
+    smaller copy (120, 240 or 480 pixels, rounded up); without it, at most 800."""
     image = await engine.art.get(key)
     if image is None:
         raise HTTPException(404, engine.art.errors.get(key, "no picture"))
-    data, ctype = image
+    data, ctype = await scaled.get(key, image, w)
     # Pictures come from elsewhere: never let one run script on this origin.
     headers = {"Cache-Control": "private, max-age=86400", "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
                "X-Content-Type-Options": "nosniff"}

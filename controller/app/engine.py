@@ -58,6 +58,7 @@ ICECAST_STATUS_URL = os.environ.get("ICECAST_STATUS_URL", "http://icecast:8000/s
 CHANNELS_FILE = Path(os.environ.get("CHANNELS_FILE", "/data/channels.json"))
 SAVED_DIR = Path(os.environ.get("SAVED_DIR", "/data/saved"))  # recordings saved for later, on disk
 TICK = 1.0
+TICK_IDLE = 3.0  # nobody watching live and no clip under way: a slower look is plenty
 # files an iPhone plays straight away; a cut-in in another format (WebM/Opus) is fetched again
 PHONE_PLAYABLE = (".m4a", ".mp4", ".aac", ".mp3")
 WAIT_NOTE = {"live": "live now, plays once it is over", "upcoming": "live soon, plays once it is over",
@@ -73,6 +74,7 @@ _WAIT_FIELDS = ("kind", "source_id", "source_name", "item_id", "title", "media",
 HOLD_MAX = 600  # a spot waits at most this long for a song change
 RECORD_MIN_FREE = 64 << 20  # a kept program stops recording when less space than this is left
 RESTART_EVERY = 30  # seconds between Liquidsoap restarts for channel changes
+SOURCE_CHECKS = 4  # sources checked at the same time
 DOWNLOAD_WORKERS = 3  # clips downloaded at once, so one slow video doesn't hold up the rest
 
 
@@ -637,6 +639,7 @@ class Engine:
                 cfg = self.config
                 interval = cfg.settings.poll_minutes * 60
                 now = time.time()
+                due = []
                 for kind, sources in (("video", cfg.video), ("podcast", cfg.podcasts)):
                     for src in sources:
                         st = self.source_state.setdefault(src.id, {"last_check": 0, "error": ""})
@@ -644,7 +647,19 @@ class Engine:
                         if not forced and (not src.enabled or now - st["last_check"] < interval):
                             continue
                         self._force_check.discard(src.id)
+                        due.append((kind, src, st))
+                # A few at once, so one slow feed or video site doesn't hold up all the others.
+                # Each check handles what it found in one go (no waiting in between), so the
+                # queue never sees two checks half done.
+                limit = asyncio.Semaphore(SOURCE_CHECKS)
+
+                async def check(kind, src, st):
+                    async with limit:
                         await self._check(kind, src, st)
+
+                for (_, src, _), result in zip(due, await asyncio.gather(*(check(*d) for d in due), return_exceptions=True)):
+                    if isinstance(result, Exception):
+                        log.error("checking %s failed", src.name, exc_info=result)
             except Exception:
                 log.exception("poll loop error")
             self._wake_poll.clear()
@@ -960,7 +975,7 @@ class Engine:
             if time.time() - self._pruned_at > 3600:  # otherwise only when something new is kept
                 self._pruned_at = time.time()
                 await asyncio.to_thread(prune_replays, REPLAY_KEEP)
-            await asyncio.sleep(TICK)
+            await asyncio.sleep(TICK if self.feeds or self.items else TICK_IDLE)
 
     # --- change tracking for the live feed --------------------------------------
 
@@ -973,8 +988,11 @@ class Engine:
             prog = (cs.on_program.program.name, cs.on_program.end) if cs.on_program else None
             chans[cid] = (liq, prog, cs.listeners, cs.music_error, cs.spots, cs.shows, cs.ended)
         items = [(i.uid, i.state, i.channel, round((i.progress or 0) * 20)) for i in self.items]
-        sig = json.dumps([id(self.config), self.liq_up, chans, items, self.source_state, self._waiting_rev,
-                          self.missing_streams, self.mount_listeners], sort_keys=True, default=str)
+        # When a source was last checked moves with every routine check and is shown nowhere
+        # live, so it alone is no change. The history counts (saved, unsaved, new lines).
+        sources = {k: {f: v for f, v in st.items() if f != "last_check"} for k, st in self.source_state.items()}
+        sig = json.dumps([id(self.config), self.liq_up, chans, items, sources, self._waiting_rev,
+                          self.missing_streams, self.mount_listeners, self.store.rev], sort_keys=True, default=str)
         if sig != self._signature:
             self._signature = sig
             self.version += 1
